@@ -6,11 +6,12 @@ import io
 import json
 import shutil
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 YT_DLP_DIR = ROOT / 'plugin' / 'yt-dlp'
@@ -43,10 +44,17 @@ def read_version(path, name='__version__'):
     return read_assignments(path, [name])[name]
 
 
+def same_version(a, b):
+    """Compare versions ignoring zero padding, e.g. '2026.12.06' == '2026.12.6'."""
+    def norm(v):
+        return tuple(int(p) if p.isdigit() else p for p in str(v).split('.'))
+    return a is not None and b is not None and norm(a) == norm(b)
+
+
 def fetch(url):
     request = urllib.request.Request(url, headers={'User-Agent': 'elephant-update-tools'})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(request, timeout=120) as response:
             return response.read()
     except urllib.error.HTTPError as e:
         hint = ' (no such package version on PyPI?)' if e.code == 404 else ''
@@ -61,37 +69,80 @@ def pypi_metadata(package, version=None):
     return json.loads(fetch(url))
 
 
-def download_wheel(package, version):
-    """Download the pure-Python wheel of package==version and check its SHA-256 against PyPI."""
+def download(package, version, packagetype='bdist_wheel'):
+    """Download a release file of package==version and check its SHA-256 against PyPI.
+
+    packagetype is 'bdist_wheel' (prefers the pure-Python wheel) or 'sdist'.
+    Returns (filename, data).
+    """
     meta = pypi_metadata(package, version)
-    wheels = [f for f in meta['urls'] if f['packagetype'] == 'bdist_wheel']
-    if not wheels:
-        fail(f'no wheel published for {package} {version}')
-    wheel = next((f for f in wheels if f['filename'].endswith('-none-any.whl')), wheels[0])
-    print(f'Downloading {wheel["filename"]}')
-    data = fetch(wheel['url'])
-    if hashlib.sha256(data).hexdigest() != wheel['digests']['sha256']:
-        fail(f'SHA-256 mismatch for {wheel["filename"]}')
-    return data
+    files = [f for f in meta['urls'] if f['packagetype'] == packagetype]
+    if not files:
+        fail(f'no {packagetype} published for {package} {version}')
+    chosen = next((f for f in files if f['filename'].endswith('-none-any.whl')), files[0])
+    print(f'Downloading {chosen["filename"]}')
+    data = fetch(chosen['url'])
+    if hashlib.sha256(data).hexdigest() != chosen['digests']['sha256']:
+        fail(f'SHA-256 mismatch for {chosen["filename"]}')
+    return chosen['filename'], data
 
 
-def install_from_wheel(data, package_dir, target, verify=None):
-    """Replace target with the package_dir/ folder from the wheel.
+def download_wheel(package, version):
+    return download(package, version, 'bdist_wheel')[1]
 
+
+def _extract(filename, data, package_dir, dest, exclude):
+    """Extract the package_dir/ folder of a wheel or sdist into dest/package_dir."""
+    def wanted(parts):
+        # parts: path inside the package's own tree, starting with package_dir.
+        rel = '/'.join(parts)
+        return parts and parts[0] == package_dir and rel not in exclude
+
+    found = False
+    if filename.endswith('.whl'):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for name in archive.namelist():
+                parts = PurePosixPath(name).parts
+                if name.endswith('/') or not wanted(parts):
+                    continue
+                target = dest.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.read(name))
+                found = True
+    elif filename.endswith(('.tar.gz', '.tgz')):
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            for member in archive.getmembers():
+                # sdists have a single top folder, e.g. yt_dlp-2026.12.6/
+                parts = PurePosixPath(member.name).parts[1:]
+                if not member.isfile() or not wanted(parts) or '..' in parts:
+                    continue
+                target = dest.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.extractfile(member).read())
+                found = True
+    else:
+        fail(f'unsupported archive {filename}')
+    if not found:
+        fail(f'{filename} does not contain {package_dir}/')
+
+
+def install(filename, data, package_dir, target, verify=None, exclude=()):
+    """Replace target with the package_dir/ folder from a wheel or sdist.
+
+    Paths in exclude (relative, starting with package_dir/) are skipped.
     verify(new_dir) is called on the extracted folder first; it should call fail()
     to abort. target is left untouched unless extraction and verification succeed.
     """
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        prefix = f'{package_dir}/'
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            members = [m for m in archive.namelist() if m.startswith(prefix)]
-            if not members:
-                fail(f'wheel does not contain {prefix}')
-            archive.extractall(tmp, members)
+        _extract(filename, data, package_dir, tmp, set(exclude))
         new_dir = tmp / package_dir
         if verify:
             verify(new_dir)
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(new_dir, target)
+
+
+def install_from_wheel(data, package_dir, target, verify=None):
+    install('package.whl', data, package_dir, target, verify)
